@@ -1,17 +1,7 @@
-#
-# Copyright (C) 2023, Inria
-# GRAPHDECO research group, https://team.inria.fr/graphdeco
-# All rights reserved.
-#
-# This software is free for non-commercial, research and evaluation use 
-# under the terms of the LICENSE.md file.
-#
-# For inquiries contact  george.drettakis@inria.fr
-#
-
 import torch
 import numpy as np
 from utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotation
+from optimization.adam import NevaAdam
 from torch import nn
 import os
 import json
@@ -189,7 +179,7 @@ class GaussianModel:
             {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
             {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
         ]
-        self.optimizer = None  # TODO(Neva): my Adam, using the parameter groups in l
+        self.optimizer = NevaAdam(l, lr = 0.0, eps = 1e-15)
         self.exposure_optimizer = None  # TODO(Neva)
         self.xyz_scheduler_args = None  # TODO(Neva): my learning-rate schedule
         self.exposure_scheduler_args = None  # TODO(Neva)
