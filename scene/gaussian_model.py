@@ -1,4 +1,4 @@
-]633;E;git show reference-baseline:scene/gaussian_model.py;c7df50f1-a340-48d7-87e4-967f03b3bfff]633;C#
+#
 # Copyright (C) 2023, Inria
 # GRAPHDECO research group, https://team.inria.fr/graphdeco
 # All rights reserved.
