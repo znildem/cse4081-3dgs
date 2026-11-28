@@ -11,8 +11,9 @@
 
 import torch
 import numpy as np
-from utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotation
+from utils.general_utils import inverse_sigmoid, build_rotation
 from optimization.adam import NevaAdam
+from optimization.lr_schedule import exponential_lr
 from torch import nn
 import os
 import json
@@ -191,12 +192,25 @@ class GaussianModel:
             {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
         ]
         self.optimizer = NevaAdam(l, lr = 0.0, eps = 1e-15)
-        self.exposure_optimizer = None  # TODO(Neva)
-        self.xyz_scheduler_args = None  # TODO(Neva): my learning-rate schedule
-        self.exposure_scheduler_args = None  # TODO(Neva)
+        # Position learning rate decays exponentially over training (scaled by scene size)
+        self.xyz_scheduler_args = exponential_lr(lr_init = training_args.position_lr_init * self.spatial_lr_scale,
+                    lr_final = training_args.position_lr_final * self.spatial_lr_scale,
+                    max_steps = training_args.position_lr_max_steps,
+                    delay_mult = training_args.position_lr_delay_mult)
+
+        # Exposure compensation is an optional reference feature that our training does not use
+        self.exposure_optimizer = None
+        self.exposure_scheduler_args = None
 
     def update_learning_rate(self, iteration):
-        raise NotImplementedError("TODO(Neva)")
+        """
+        Called every training step: sets the position learning rate from the schedule.
+        """
+        for param_group in self.optimizer.param_groups:
+            if param_group["name"] == "xyz":
+                lr = self.xyz_scheduler_args(iteration)
+                param_group["lr"] = lr
+                return lr
 
     def construct_list_of_attributes(self):
         l = ['x', 'y', 'z', 'nx', 'ny', 'nz']
