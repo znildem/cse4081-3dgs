@@ -129,6 +129,10 @@ class SSIM(torch.autograd.Function):
         return grad_out * grad_x, None
 
 def ssim(x, y):
+    # A batch of images (N, C, H, W), e.g., from metrics.py: average SSIM over the batch
+    if x.dim() == 4:
+        return torch.stack([SSIM.apply(a, b) for a, b in zip(x, y)]).mean()
+    # A single image (C, H, W), as in training
     return SSIM.apply(x, y)
 
 def photometric_loss(image, gt, lambda_dssim = 0.2):
