@@ -32,7 +32,7 @@ except:
 
 class GaussianModel:
 
-    def setup_functions(self):
+    def setup_functions(self): # Neva
         def build_covariance_from_scaling_rotation(scaling, scaling_modifier, rotation):
             L = build_scaling_rotation(scaling_modifier * scaling, rotation)
             actual_covariance = L @ L.transpose(1, 2)
@@ -179,7 +179,7 @@ class GaussianModel:
         exposure = torch.eye(3, 4, device="cuda")[None].repeat(len(cam_infos), 1, 1)
         self._exposure = nn.Parameter(exposure.requires_grad_(True))
 
-    def training_setup(self, training_args):
+    def training_setup(self, training_args): # Neva
         self.percent_dense = training_args.percent_dense
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
@@ -203,7 +203,7 @@ class GaussianModel:
         self.exposure_optimizer = None
         self.exposure_scheduler_args = None
 
-    def update_learning_rate(self, iteration):
+    def update_learning_rate(self, iteration): # Neva
         """
         Called every training step: sets the position learning rate from the schedule.
         """
@@ -304,13 +304,13 @@ class GaussianModel:
 
         self.active_sh_degree = self.max_sh_degree
 
-    def replace_tensor_to_optimizer(self, tensor, name):
+    def replace_tensor_to_optimizer(self, tensor, name): # Neva
         """
         Opacity reset: swap in new values and clear that group's Adam memory.
         """
         return self.optimizer.replace_param(name, tensor)
 
-    def _prune_optimizer(self, mask):
+    def _prune_optimizer(self, mask): # Neva
         """
         Pruning: keep only the Gaussians where mask is True, in the parameter and in Adam's memory.
         """
@@ -333,7 +333,7 @@ class GaussianModel:
         self.max_radii2D = self.max_radii2D[valid_points_mask]
         self.tmp_radii = self.tmp_radii[valid_points_mask]
 
-    def cat_tensors_to_optimizer(self, tensors_dict):
+    def cat_tensors_to_optimizer(self, tensors_dict): # Neva
         """
         Clone/split: append new Guassians, with fresh (zero) Adam memory.
         """
