@@ -20,7 +20,7 @@ def main():
 
     # 3. Property checks: outputs are always valid
     results.append(("scales are positive ", bool((scaling_activation(x) > 0).all())))
-    results.append(("opacities in (0, 1) ", bool((opacity_activation(o) < 1).all())))
+    results.append(("opacities in (0, 1) ", bool(((opacity_activation(o) < 1) & (opacity_activation(o) > 0)).all())))
     results.append(("rotations are unit length ", torch.allclose(rotation_activation(q).norm(dim = -1), torch.ones(20, dtype = torch.float64))))
 
     for name, ok in results:
