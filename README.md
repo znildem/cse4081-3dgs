@@ -17,6 +17,24 @@ My part is the optimization: the part that makes the Gaussians learn the scene. 
 
 I also edited `scene/gaussian_model.py` (it uses my optimizer, schedule, and activations), `metrics.py` (it uses my SSIM), and added `#include <cstdint>` to the reference rasterizer so it compiles on AI Panther.
 
+### First-time setup (AI Panther)
+
+```bash
+source /etc/profile.d/modules.sh 2>/dev/null || source /opt/modules/init/bash
+module load cuda/12.6.2-gcc-13.3.0-fna2be5
+python3 -m venv ~/envs/gs
+source ~/envs/gs/bin/activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+pip install plyfile tqdm opencv-python-headless joblib
+export TORCH_CUDA_ARCH_LIST="8.9"
+pip install --no-build-isolation ./submodules/diff-gaussian-rasterization
+pip install --no-build-isolation ./submodules/simple-knn
+```
+
+The cluster's default CUDA (13.0) is too new, so the 12.6 module is needed.
+
+**Data prep:** the statue frames go in `data/panther/input/`, then `python convert.py -s data/panther --colmap_executable tools/colmap_wrapper.sh`. AI Panther has no COLMAP, so the wrapper runs the official COLMAP container (`apptainer pull data/colmap.sif docker://colmap/colmap:latest`, needs `module load apptainer/1.4.1-gcc-13.3.0-nmn2ykt`) and translates two option names that COLMAP 4 renamed.
+
 ### How to run
 
 On AI Panther (GPU session), every new terminal first needs:
@@ -63,7 +81,7 @@ Panther statue (287 frames from Ethan's video, COLMAP poses, half resolution, ev
 | Training time | 18 min 58 s | 21 min 13 s |
 | Final number of Gaussians | | 2.43 million |
 
-My version gets the same quality as the reference. It's about 2 minutes slower because the reference uses fused CUDA code for the loss and optimizer, while mine is written in plain PyTorch. The training log, metrics, and snapshot images are in `results/neva/panther_30k/`.
+My version gets the same quality as the reference. It's about 2 minutes slower because the reference uses fused CUDA code for the loss and optimizer, while mine is written in plain PyTorch. The training log, metrics, and snapshot images are in `results/neva/panther_30k/`, and the reference's metrics are in `results/reference/`.
 
 ### References
 
