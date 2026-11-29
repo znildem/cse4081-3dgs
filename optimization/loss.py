@@ -95,3 +95,38 @@ def ssim_value(x, y):
     _, _, A1, A2, B1, B2 = ssim_stats(x, y, kernel)
     ssim_map = (A1 * A2) / (B1 * B2)
     return ssim_map.mean()
+
+class SSIM(torch.autograd.Function):
+    """
+    Mean SSIM between the rendered image x and the photo y, with a hand-written gradient.
+    """
+    @staticmethod
+    def forward(ctx, x, y):
+        kernel = gaussian_kernel_1d(device = x.device, dtype = x.dtype)
+        mu_x, mu_y, A1, A2, B1, B2 = ssim_stats(x, y, kernel)
+        S = (A1 * A2) / (B1 * B2)
+
+        # Keeping everything the backward pass needs
+        ctx.save_for_backward(x, y, mu_x, mu_y, A1, A2, B1, B2, S)
+        ctx.kernel = kernel
+        return S.mean()
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, y, mu_x, mu_y, A1, A2, B1, B2, S = ctx.saved_tensors
+        kernel = ctx.kernel
+        M = S.numel()
+
+        # Step 2: derivatives of S with respect to mu_x, P_xx = blur(x ** 2), P_xy = blur(x * y)
+        dS_dmu = 2 * mu_y * (A2 - A1) / (B1 * B2) - 2 * mu_x * S * (1 / B1 - 1 / B2)
+        dS_dPxx = -S / B2
+        dS_dPxy = 2 * A1 / (B1 * B2)
+
+        # Step 3: back from blurred quantities to pixels (the blur is its own transpose)
+        grad_x = (gaussian_blur(dS_dmu, kernel) + 2 * x * gaussian_blur(dS_dPxx, kernel) + y * gaussian_blur(dS_dPxy, kernel)) / M 
+
+        # The photo y is fixed, so it gets no gradient
+        return grad_out * grad_x, None
+
+def ssim(x, y):
+    return SSIM.apply(x, y)
