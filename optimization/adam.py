@@ -74,7 +74,7 @@ class NevaAdam(torch.optim.Optimizer):
         group["params"][0] = new_param
 
         # Only if Adam has stepped already
-        if state if not None:
+        if state:
             state["exp_avg"] = new_m
             state["exp_avg_sq"] = new_v
 
@@ -91,8 +91,8 @@ class NevaAdam(torch.optim.Optimizer):
         for group in self.param_groups:
             old_param = group["params"][0]
             state = self.state.get(old_param, None)
-            new_m = state["exp_avg"][keep_mask] if state if not None else None
-            new_v = state["exp_avg_sq"][keep_mask] if state if not None else None
+            new_m = state["exp_avg"][keep_mask] if state else None
+            new_v = state["exp_avg_sq"][keep_mask] if state else None
             new_params[group["name"]] = self._swap_param(group, old_param[keep_mask], new_m, new_v)
         return new_params
 
