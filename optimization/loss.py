@@ -130,3 +130,11 @@ class SSIM(torch.autograd.Function):
 
 def ssim(x, y):
     return SSIM.apply(x, y)
+
+def photometric_loss(image, gt, lambda_dssim = 0.2):
+    """
+    3DGS training loss: (1 - lambda) * L1 + lambda * (1 - SSIM).
+    Both parts use hand-written gradients.
+    PyTorch only combines them with the sum and product rules.
+    """
+    return (1.0 - lambda_dssim) * l1_loss(image, gt) + lambda_dssim * (1.0 - ssim(image, gt))
