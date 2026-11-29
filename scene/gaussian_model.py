@@ -14,6 +14,7 @@ import numpy as np
 from utils.general_utils import inverse_sigmoid, build_rotation
 from optimization.adam import NevaAdam
 from optimization.lr_schedule import exponential_lr
+from optimization.activations import scaling_activation, opacity_activation, rotation_activation
 from torch import nn
 import os
 import json
@@ -38,16 +39,16 @@ class GaussianModel:
             symm = strip_symmetric(actual_covariance)
             return symm
 
-        self.scaling_activation = None  # TODO(Neva)
+        self.scaling_activation = scaling_activation
         self.scaling_inverse_activation = torch.log
 
         self.covariance_activation = build_covariance_from_scaling_rotation
 
-        self.opacity_activation = None  # TODO(Neva)
+        self.opacity_activation = opacity_activation
 
         self.inverse_opacity_activation = inverse_sigmoid
 
-        self.rotation_activation = None  # TODO(Neva)
+        self.rotation_activation = rotation_activation
 
 
     def __init__(self, sh_degree, optimizer_type="default"):
