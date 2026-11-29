@@ -1,4 +1,5 @@
 import torch
+from torch import nn
 
 # The class inherits from PyTorch's base optimizer class
 class NevaAdam(torch.optim.Optimizer):
@@ -57,3 +58,72 @@ class NevaAdam(torch.optim.Optimizer):
 
                 # 3. Updating the parameter
                 p.add_(-lr * m_hat / (v_hat.sqrt() +eps))
+
+    # Shared helper
+    def _swap_param(self, group, new_values, new_m = None, new_v = None):
+        """
+        Replacing a group's parameter tensor and moving Adam's memory to the new tensor.
+        """
+        old_param = group["params"][0]
+
+        # Taking the memory off the old key
+        state = self.state.pop(old_param, None)
+
+        # New trainable tensor
+        new_param = nn.Parameter(new_values.detach())
+        group["params"][0] = new_param
+
+        # Only if Adam has stepped already
+        if state if not None:
+            state["exp_avg"] = new_m
+            state["exp_avg_sq"] = new_v
+
+            # Putting the memory on the new key
+            self.state[new_param] = state
+        return new_param
+
+    @torch.no_grad()
+    def prune_rows(self, keep_mask):
+        """
+        Keeping only the Gaussians where keep_mask is True, in every group.
+        """
+        new_params = {}
+        for group in self.param_groups:
+            old_param = group["params"][0]
+            state = self.state.get(old_param, None)
+            new_m = state["exp_avg"][keep_mask] if state if not None else None
+            new_v = state["exp_avg_sq"][keep_mask] if state if not None else None
+            new_params[group["name"]] = self._swap_param(group, old_param[keep_mask], new_m, new_v)
+        return new_params
+
+    @torch.no_grad()
+    def add_rows(self, new_rows):
+        """
+        Appending new Gaussians (from clone/split) to every group.
+        Their memory starts at zero.
+        new_rows is a dictionary {group_name: tensor of new rows}.
+        """
+        new_params = {}
+        for group in self.param_groups:
+            old_param = group["params"][0]
+            extra = new_rows[group["name"]]
+            state = self.state.get(old_param, None)
+            new_m = torch.cat((state["exp_avg"], torch.zeros_like(extra)), dim = 0) if state else None
+            new_v = torch.cat((state["exp_avg_sq"], torch.zeros_like(extra)), dim = 0) if state else None
+            new_params[group["name"]] = self._swap_param(group, torch.cat((old_param, extra), dim = 0), new_m, new_v)
+        return new_params
+
+    @torch.no_grad()
+    def replace_param(self, name, new_values):
+        """
+        Replacing one group's values (same size) and resetting that group's memory to zero.
+        Used for the opacity reset.
+        """
+        new_params = {}
+        for group in self.param_groups:
+            if group["name"] == name:
+                state = self.state.get(group["params"][0], None)
+                new_m = torch.zeros_like(new_values) if state else None
+                new_v = torch.zeros_like(new_values) if state else None
+                new_params[name] = self._swap_param(group, new_values, new_m, new_v)
+        return new_params
