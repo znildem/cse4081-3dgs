@@ -11,7 +11,10 @@
 
 import torch
 import numpy as np
-from utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotation
+from utils.general_utils import inverse_sigmoid, build_rotation
+from optimization.adam import NevaAdam
+from optimization.lr_schedule import exponential_lr
+from optimization.activations import scaling_activation, opacity_activation, rotation_activation
 from torch import nn
 import os
 import json
@@ -29,22 +32,23 @@ except:
 
 class GaussianModel:
 
-    def setup_functions(self):
+    def setup_functions(self): # Neva
         def build_covariance_from_scaling_rotation(scaling, scaling_modifier, rotation):
             L = build_scaling_rotation(scaling_modifier * scaling, rotation)
             actual_covariance = L @ L.transpose(1, 2)
             symm = strip_symmetric(actual_covariance)
             return symm
-        
-        self.scaling_activation = torch.exp
+
+        self.scaling_activation = scaling_activation
         self.scaling_inverse_activation = torch.log
 
         self.covariance_activation = build_covariance_from_scaling_rotation
 
-        self.opacity_activation = torch.sigmoid
+        self.opacity_activation = opacity_activation
+
         self.inverse_opacity_activation = inverse_sigmoid
 
-        self.rotation_activation = torch.nn.functional.normalize
+        self.rotation_activation = rotation_activation
 
 
     def __init__(self, sh_degree, optimizer_type="default"):
@@ -175,7 +179,7 @@ class GaussianModel:
         exposure = torch.eye(3, 4, device="cuda")[None].repeat(len(cam_infos), 1, 1)
         self._exposure = nn.Parameter(exposure.requires_grad_(True))
 
-    def training_setup(self, training_args):
+    def training_setup(self, training_args): # Neva
         self.percent_dense = training_args.percent_dense
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
@@ -188,38 +192,25 @@ class GaussianModel:
             {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
             {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
         ]
+        self.optimizer = NevaAdam(l, lr = 0.0, eps = 1e-15)
+        # Position learning rate decays exponentially over training (scaled by scene size)
+        self.xyz_scheduler_args = exponential_lr(lr_init = training_args.position_lr_init * self.spatial_lr_scale,
+                    lr_final = training_args.position_lr_final * self.spatial_lr_scale,
+                    max_steps = training_args.position_lr_max_steps,
+                    delay_mult = training_args.position_lr_delay_mult)
 
-        if self.optimizer_type == "default":
-            self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
-        elif self.optimizer_type == "sparse_adam":
-            try:
-                self.optimizer = SparseGaussianAdam(l, lr=0.0, eps=1e-15)
-            except:
-                # A special version of the rasterizer is required to enable sparse adam
-                self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
+        # Exposure compensation is an optional reference feature that our training does not use
+        self.exposure_optimizer = None
+        self.exposure_scheduler_args = None
 
-        self.exposure_optimizer = torch.optim.Adam([self._exposure])
-
-        self.xyz_scheduler_args = get_expon_lr_func(lr_init=training_args.position_lr_init*self.spatial_lr_scale,
-                                                    lr_final=training_args.position_lr_final*self.spatial_lr_scale,
-                                                    lr_delay_mult=training_args.position_lr_delay_mult,
-                                                    max_steps=training_args.position_lr_max_steps)
-        
-        self.exposure_scheduler_args = get_expon_lr_func(training_args.exposure_lr_init, training_args.exposure_lr_final,
-                                                        lr_delay_steps=training_args.exposure_lr_delay_steps,
-                                                        lr_delay_mult=training_args.exposure_lr_delay_mult,
-                                                        max_steps=training_args.iterations)
-
-    def update_learning_rate(self, iteration):
-        ''' Learning rate scheduling per step '''
-        if self.pretrained_exposures is None:
-            for param_group in self.exposure_optimizer.param_groups:
-                param_group['lr'] = self.exposure_scheduler_args(iteration)
-
+    def update_learning_rate(self, iteration): # Neva
+        """
+        Called every training step: sets the position learning rate from the schedule.
+        """
         for param_group in self.optimizer.param_groups:
             if param_group["name"] == "xyz":
                 lr = self.xyz_scheduler_args(iteration)
-                param_group['lr'] = lr
+                param_group["lr"] = lr
                 return lr
 
     def construct_list_of_attributes(self):
@@ -255,14 +246,10 @@ class GaussianModel:
         el = PlyElement.describe(elements, 'vertex')
         PlyData([el]).write(path)
 
-    def reset_opacity(self):
-        # Alfonso - density control
-        # Push every opacity down so unneeded Gaussians stay faint and get deleted later.
-        #   1. New opacity = the smaller of (current opacity, 0.01), for every Gaussian
-        #   2. Turn it back into stored form (inverse_opacity_activation)
-        #   3. Hand it to the optimizer: replace_tensor_to_optimizer(new, "opacity")
-        #   4. Save what comes back as self._opacity
-        pass
+    def reset_opacity(self): # alfonso?
+        opacities_new = self.inverse_opacity_activation(torch.min(self.get_opacity, torch.ones_like(self.get_opacity)*0.01))
+        optimizable_tensors = self.replace_tensor_to_optimizer(opacities_new, "opacity")
+        self._opacity = optimizable_tensors["opacity"]
 
     def load_ply(self, path, use_train_test_exp = False):
         plydata = PlyData.read(path)
@@ -317,123 +304,124 @@ class GaussianModel:
 
         self.active_sh_degree = self.max_sh_degree
 
-    def replace_tensor_to_optimizer(self, tensor, name):
-        optimizable_tensors = {}
-        for group in self.optimizer.param_groups:
-            if group["name"] == name:
-                stored_state = self.optimizer.state.get(group['params'][0], None)
-                stored_state["exp_avg"] = torch.zeros_like(tensor)
-                stored_state["exp_avg_sq"] = torch.zeros_like(tensor)
+    def replace_tensor_to_optimizer(self, tensor, name): # Neva
+        """
+        Opacity reset: swap in new values and clear that group's Adam memory.
+        """
+        return self.optimizer.replace_param(name, tensor)
 
-                del self.optimizer.state[group['params'][0]]
-                group["params"][0] = nn.Parameter(tensor.requires_grad_(True))
-                self.optimizer.state[group['params'][0]] = stored_state
+    def _prune_optimizer(self, mask): # Neva
+        """
+        Pruning: keep only the Gaussians where mask is True, in the parameter and in Adam's memory.
+        """
+        return self.optimizer.prune_rows(mask)
 
-                optimizable_tensors[group["name"]] = group["params"][0]
-        return optimizable_tensors
+    def prune_points(self, mask): # alfonso?
+        valid_points_mask = ~mask
+        optimizable_tensors = self._prune_optimizer(valid_points_mask)
 
-    def _prune_optimizer(self, mask):
-        optimizable_tensors = {}
-        for group in self.optimizer.param_groups:
-            stored_state = self.optimizer.state.get(group['params'][0], None)
-            if stored_state is not None:
-                stored_state["exp_avg"] = stored_state["exp_avg"][mask]
-                stored_state["exp_avg_sq"] = stored_state["exp_avg_sq"][mask]
+        self._xyz = optimizable_tensors["xyz"]
+        self._features_dc = optimizable_tensors["f_dc"]
+        self._features_rest = optimizable_tensors["f_rest"]
+        self._opacity = optimizable_tensors["opacity"]
+        self._scaling = optimizable_tensors["scaling"]
+        self._rotation = optimizable_tensors["rotation"]
 
-                del self.optimizer.state[group['params'][0]]
-                group["params"][0] = nn.Parameter((group["params"][0][mask].requires_grad_(True)))
-                self.optimizer.state[group['params'][0]] = stored_state
+        self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
 
-                optimizable_tensors[group["name"]] = group["params"][0]
-            else:
-                group["params"][0] = nn.Parameter(group["params"][0][mask].requires_grad_(True))
-                optimizable_tensors[group["name"]] = group["params"][0]
-        return optimizable_tensors
+        self.denom = self.denom[valid_points_mask]
+        self.max_radii2D = self.max_radii2D[valid_points_mask]
+        self.tmp_radii = self.tmp_radii[valid_points_mask]
 
-    def prune_points(self, mask):
-        # Alfonso - density control
-        # Delete Gaussians. mask is True for the ones to delete.
-        #   1. keep = the opposite of mask
-        #   2. _prune_optimizer(keep) returns every parameter with only the kept rows
-        #   3. Save those as self._xyz, _features_dc, _features_rest, _opacity, _scaling, _rotation
-        #   4. Cut the same rows out of xyz_gradient_accum, denom, max_radii2D, tmp_radii
-        pass
+    def cat_tensors_to_optimizer(self, tensors_dict): # Neva
+        """
+        Clone/split: append new Guassians, with fresh (zero) Adam memory.
+        """
+        return self.optimizer.add_rows(tensors_dict)
 
-    def cat_tensors_to_optimizer(self, tensors_dict):
-        optimizable_tensors = {}
-        for group in self.optimizer.param_groups:
-            assert len(group["params"]) == 1
-            extension_tensor = tensors_dict[group["name"]]
-            stored_state = self.optimizer.state.get(group['params'][0], None)
-            if stored_state is not None:
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii): # alfonso?
+        d = {"xyz": new_xyz,
+        "f_dc": new_features_dc,
+        "f_rest": new_features_rest,
+        "opacity": new_opacities,
+        "scaling" : new_scaling,
+        "rotation" : new_rotation}
 
-                stored_state["exp_avg"] = torch.cat((stored_state["exp_avg"], torch.zeros_like(extension_tensor)), dim=0)
-                stored_state["exp_avg_sq"] = torch.cat((stored_state["exp_avg_sq"], torch.zeros_like(extension_tensor)), dim=0)
+        optimizable_tensors = self.cat_tensors_to_optimizer(d)
+        self._xyz = optimizable_tensors["xyz"]
+        self._features_dc = optimizable_tensors["f_dc"]
+        self._features_rest = optimizable_tensors["f_rest"]
+        self._opacity = optimizable_tensors["opacity"]
+        self._scaling = optimizable_tensors["scaling"]
+        self._rotation = optimizable_tensors["rotation"]
 
-                del self.optimizer.state[group['params'][0]]
-                group["params"][0] = nn.Parameter(torch.cat((group["params"][0], extension_tensor), dim=0).requires_grad_(True))
-                self.optimizer.state[group['params'][0]] = stored_state
+        self.tmp_radii = torch.cat((self.tmp_radii, new_tmp_radii))
+        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
-                optimizable_tensors[group["name"]] = group["params"][0]
-            else:
-                group["params"][0] = nn.Parameter(torch.cat((group["params"][0], extension_tensor), dim=0).requires_grad_(True))
-                optimizable_tensors[group["name"]] = group["params"][0]
-
-        return optimizable_tensors
-
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii):
-        # Alfonso - density control
-        # Add new Gaussians to the end of every table.
-        #   1. Put the new rows in a dict with the optimizer's names:
-        #      xyz, f_dc, f_rest, opacity, scaling, rotation
-        #   2. cat_tensors_to_optimizer(dict) returns the longer tensors
-        #   3. Save those as self._xyz, _features_dc, _features_rest, _opacity, _scaling, _rotation
-        #   4. Add the new radii to the end of tmp_radii
-        #   5. Evidence starts over: xyz_gradient_accum, denom, max_radii2D all zeros,
-        #      one slot per Gaussian
-        pass
-
-    def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
-        # Alfonso - density control
-        # Big Gaussians that need help -> N smaller ones each.
-        #   1. grads only covers the Gaussians that existed before cloning,
-        #      so pad it with zeros up to the current count
-        #   2. Pick: gradient >= grad_threshold AND biggest size > percent_dense * scene_extent
-        #   3. N random offsets per picked Gaussian: size * normal random number,
-        #      then turned by the Gaussian's rotation
-        #   4. Child position = parent center + offset
-        #   5. Child size = parent size / (0.8 * N), stored as log
-        #   6. Rotation, colors, opacity, radii are copied from the parent
-        #   7. densification_postfix(...) adds the children
-        #   8. prune_points(...) deletes the parents
-        pass
-
-    def densify_and_clone(self, grads, grad_threshold, scene_extent):
+    def densify_and_split(self, grads, grad_threshold, scene_extent, N=2): # alfonso?
+        n_init_points = self.get_xyz.shape[0]
         # Extract points that satisfy the gradient condition
-        # Alfonso - density control
-        # Small Gaussians that need help -> one exact copy each.
-        #   1. Pick: gradient length >= grad_threshold AND biggest size <= percent_dense * scene_extent
-        #   2. Copy every parameter row of the picked ones (and their radii)
-        #   3. densification_postfix(...) adds the copies
-        pass
+        padded_grad = torch.zeros((n_init_points), device="cuda")
+        padded_grad[:grads.shape[0]] = grads.squeeze()
+        selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
+        selected_pts_mask = torch.logical_and(selected_pts_mask,
+                                              torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
 
-    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii):
-        # Alfonso - density control
-        # One full run. train.py calls this every 100 iterations.
-        #   1. Average gradient = xyz_gradient_accum / denom (0 where never seen)
-        #   2. Save radii as self.tmp_radii
-        #   3. densify_and_clone, then densify_and_split
-        #   4. Mark for deletion: opacity < min_opacity
-        #   5. If max_screen_size is given, also mark:
-        #      screen radius > max_screen_size, or biggest size > 0.1 * extent
-        #   6. prune_points(marked)
-        #   7. Clear tmp_radii
-        pass
+        stds = self.get_scaling[selected_pts_mask].repeat(N,1)
+        means =torch.zeros((stds.size(0), 3),device="cuda")
+        samples = torch.normal(mean=means, std=stds)
+        rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N,1,1)
+        new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[selected_pts_mask].repeat(N, 1)
+        new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_pts_mask].repeat(N,1) / (0.8*N))
+        new_rotation = self._rotation[selected_pts_mask].repeat(N,1)
+        new_features_dc = self._features_dc[selected_pts_mask].repeat(N,1,1)
+        new_features_rest = self._features_rest[selected_pts_mask].repeat(N,1,1)
+        new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
+        new_tmp_radii = self.tmp_radii[selected_pts_mask].repeat(N)
 
-    def add_densification_stats(self, viewspace_point_tensor, update_filter):
-        # Alfonso - density control
-        # Collect evidence. train.py calls this every iteration.
-        #   1. For the Gaussians seen in this view (update_filter), add the length of
-        #      their 2D position gradient to xyz_gradient_accum
-        #   2. Add 1 to denom for the same ones
-        pass
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_tmp_radii)
+
+        prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
+        self.prune_points(prune_filter)
+
+    def densify_and_clone(self, grads, grad_threshold, scene_extent): # alfonso?
+        # Extract points that satisfy the gradient condition
+        selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
+        selected_pts_mask = torch.logical_and(selected_pts_mask,
+                                              torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
+        
+        new_xyz = self._xyz[selected_pts_mask]
+        new_features_dc = self._features_dc[selected_pts_mask]
+        new_features_rest = self._features_rest[selected_pts_mask]
+        new_opacities = self._opacity[selected_pts_mask]
+        new_scaling = self._scaling[selected_pts_mask]
+        new_rotation = self._rotation[selected_pts_mask]
+
+        new_tmp_radii = self.tmp_radii[selected_pts_mask]
+
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii)
+
+    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii): # alfonso?
+        grads = self.xyz_gradient_accum / self.denom
+        grads[grads.isnan()] = 0.0
+
+        self.tmp_radii = radii
+        self.densify_and_clone(grads, max_grad, extent)
+        self.densify_and_split(grads, max_grad, extent)
+
+        prune_mask = (self.get_opacity < min_opacity).squeeze()
+        if max_screen_size:
+            big_points_vs = self.max_radii2D > max_screen_size
+            big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
+            prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
+        self.prune_points(prune_mask)
+        tmp_radii = self.tmp_radii
+        self.tmp_radii = None
+
+        torch.cuda.empty_cache()
+
+    def add_densification_stats(self, viewspace_point_tensor, update_filter): # alfonso?
+        self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
+        self.denom[update_filter] += 1
