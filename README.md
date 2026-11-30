@@ -83,6 +83,16 @@ Panther statue (287 frames from Ethan's video, COLMAP poses, half resolution, ev
 
 My version gets the same quality as the reference. It's about 2 minutes slower because the reference uses fused CUDA code for the loss and optimizer, while mine is written in plain PyTorch. The training log, metrics, and snapshot images are in `results/neva/panther_30k/`, and the reference's metrics are in `results/reference/`.
 
+### Future Work
+
+There are a few things I would like to improve about my part if I had more time:
+
+- **Make the optimizer faster.** My version took about 21 minutes. Part of the reason is that my Adam updates every Gaussian at every step, even Gaussians that are not visible in the current photo and have a zero gradient. An Adam that only updates the visible Gaussians would skip a lot of wasted work. Writing the Adam step as a single CUDA kernel would also help, because right now each line of the update is its own GPU operation.
+
+- **Tune the settings for our scene.** I kept the reference values for the learning rates and for the 0.8/0.2 split between L1 and SSIM. These values were tuned for the scenes in the original paper, so testing different values on our statue scene might give better results.
+
+- **Test on more scenes.** I only did a full 30k comparison on our panther statue. Running the same comparison on more of the standard Mip-NeRF 360 scenes would better show whether my implementation matches the reference in general, not just on one scene.
+
 ### References
 
 - B. Kerbl, G. Kopanas, T. Leimkühler, G. Drettakis, "3D Gaussian Splatting for Real-Time Radiance Field Rendering," ACM Transactions on Graphics, 2023. Code: https://github.com/graphdeco-inria/gaussian-splatting
