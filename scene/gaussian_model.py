@@ -246,10 +246,14 @@ class GaussianModel:
         el = PlyElement.describe(elements, 'vertex')
         PlyData([el]).write(path)
 
-    def reset_opacity(self): # alfonso?
-        opacities_new = self.inverse_opacity_activation(torch.min(self.get_opacity, torch.ones_like(self.get_opacity)*0.01))
-        optimizable_tensors = self.replace_tensor_to_optimizer(opacities_new, "opacity")
-        self._opacity = optimizable_tensors["opacity"]
+    def reset_opacity(self):
+        # Alfonso - density control
+        # Every opacity above 0.01 is pushed down to 0.01
+        capped = torch.clamp(self.get_opacity, max=0.01)
+        # Back to stored form, then swap it into the optimizer
+        stored = self.inverse_opacity_activation(capped)
+        swapped = self.replace_tensor_to_optimizer(stored, "opacity")
+        self._opacity = swapped["opacity"]
 
     def load_ply(self, path, use_train_test_exp = False):
         plydata = PlyData.read(path)
@@ -422,6 +426,12 @@ class GaussianModel:
 
         torch.cuda.empty_cache()
 
-    def add_densification_stats(self, viewspace_point_tensor, update_filter): # alfonso?
-        self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
+    def add_densification_stats(self, viewspace_point_tensor, update_filter):
+        # Alfonso - density control
+        # Pull on each visible Gaussian's screen position (x, y only)
+        g = viewspace_point_tensor.grad[update_filter, :2]
+        # Length of the pull: sqrt(x^2 + y^2)
+        length = torch.sqrt((g * g).sum(dim=1, keepdim=True))
+        # Add it to the running total, and count one more look
+        self.xyz_gradient_accum[update_filter] += length
         self.denom[update_filter] += 1
