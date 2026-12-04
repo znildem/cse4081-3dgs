@@ -35,6 +35,20 @@ The cluster's default CUDA (13.0) is too new, so the 12.6 module is needed.
 
 **Data prep:** the statue frames go in `data/panther/input/`, then `python convert.py -s data/panther --colmap_executable tools/colmap_wrapper.sh`. AI Panther has no COLMAP, so the wrapper runs the official COLMAP container (`apptainer pull data/colmap.sif docker://colmap/colmap:latest`, needs `module load apptainer/1.4.1-gcc-13.3.0-nmn2ykt`) and translates two option names that COLMAP 4 renamed.
 
+### Data
+
+Ethan filmed our dataset. The data was taken through a phone video while walking around the panther statue in front of the SUB. We split the video into 287 frames, removed the blurry ones, and ran COLMAP on the remaining frames to obtain the camera positions and the initial point cloud (126,223 points).
+
+The data is not on GitHub because it is too big. If you want to use it, here is the COLMAP-processed data, ready for training (zip, about 287 MB):
+
+**[Panther dataset (Google Drive)](https://drive.google.com/file/d/1RKed0la9xxujbMMpmZdLM4xPOM0wvE8l/view?usp=drive_link)**
+
+The zip only has the two folders that training needs:
+- `panther/images/` – the undistorted frames
+- `panther/sparse/` – the COLMAP camera poses and point cloud
+
+To use it, download the zip and unzip it inside the repo's `data/` folder so you get `data/panther/images` and `data/panther/sparse`. The `data/` folder is already in `.gitignore`, so it won't get committed by accident. Then you can run the training command below with `-s data/panther`.
+
 ### How to run
 
 On AI Panther (GPU session), every new terminal first needs:
