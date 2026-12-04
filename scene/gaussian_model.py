@@ -464,6 +464,8 @@ class GaussianModel:
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         # Alfonso - density control
+        # Flatten the visible list so [K] and [K,1] both work
+        update_filter = update_filter.reshape(-1)
         # Pull on each visible Gaussian's screen position (x, y only)
         g = viewspace_point_tensor.grad[update_filter, :2]
         # Length of the pull: sqrt(x^2 + y^2)
