@@ -268,6 +268,14 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
 }
 
+struct BatchGaussian {
+    uint32_t id;
+    float2 xy;
+    float4 opacity;
+};
+
+// This is the function that was reimplemented by Ethan. 
+//
 // Main rasterization method. Collaboratively works on one tile per
 // block, each thread treats one pixel. Alternates between fetching 
 // and rasterizing data.
@@ -287,76 +295,90 @@ renderCUDA(
 	const float* __restrict__ depths,
 	float* __restrict__ invdepth)
 {
+	// The input to this function is in Struct of Arrays format.
+	// ranges:            start and end pixels of the tile (.x is start, .y is end)
+	// point_list:        uint32_t ids [g] of the gaussians that is sorted by depth in front to back order and by tile
+	// W & H:             the desired width and height of the image
+	// points_xy_image:   Coordinates of the center of gaussian g. (x & y)
+	// conic_opacity:     {a, b, c, opacity} for each gaussian g. I do not fully understand a, b, and c, but the equation provided in the research paper does the heavy lifting here.
+	// features:          RGB of gaussian g
+	// depths:            Depth of gaussian G away from the camera. The center of the coordinate system here is the camera
+	// bg_color:          RGB of the background.
+	// final_T:           Remaining transmittance of each pixel in the image. This is required for neva's differentiation and backward.cu
+	// out_color:         RGB output image
+	// n_contrib:         1-indexed position of the guassian id of the last gaussian blended into the given pixel
+	// invdepth:          Can be nullptr, otherwise it acts as an accumulator for (1.0f / depths[g]) * alpha * T
+
 	// Identify current tile and associated min/max pixel range.
-	auto block = cg::this_thread_block();
+
+	// My understanding of this calculation came from this really helpful beginner tutorial https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/intro-to-cuda-cpp.html#bounds-checking
 	uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
-	uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
-	uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };
-	uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
-	uint32_t pix_id = W * pix.y + pix.x;
-	float2 pixf = { (float)pix.x, (float)pix.y };
+
+	uint2 px_min = { blockIdx.x * BLOCK_X, blockIdx.y * BLOCK_Y };
+	uint2 px = { px_min.x + threadIdx.x, px_min.y + threadIdx.y };
+	uint32_t px_idx = W * px.y + px.x;
+	float2 px_float = { (float)px.x, (float)px.y };
 
 	// Check if this thread is associated with a valid pixel or outside.
-	bool inside = pix.x < W&& pix.y < H;
-	// Done threads can help with fetching, but don't rasterize
-	bool done = !inside;
+	bool done = false;
+	if (px.x >= W || px.y >= H) { done = true; }
+	bool inside = !done;
 
-	// Load start/end range of IDs to process in bit sorted list.
-	uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];
+	// Load start/end range indices 
+	uint2 range = ranges[blockIdx.y * horizontal_blocks + blockIdx.x];
 	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);
-	int toDo = range.y - range.x;
+
+	int remaining = range.y - range.x;
 
 	// Allocate storage for batches of collectively fetched data.
-	__shared__ int collected_id[BLOCK_SIZE];
-	__shared__ float2 collected_xy[BLOCK_SIZE];
-	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
+	// Before rasterization, the threads will collect data here for the next batch
+	__shared__ BatchGaussian batch[BLOCK_SIZE];
 
 	// Initialize helper variables
-	float T = 1.0f;
-	uint32_t contributor = 0;
-	uint32_t last_contributor = 0;
-	float C[CHANNELS] = { 0 };
-
+	float T = 1.0f;                // Transmittance
+	uint32_t cur_contributor = 0;
+	uint32_t last_contributor = 0; // Required for n_contrib
+	float C[CHANNELS] = { 0 };     // Data for the gaussian in this thread
 	float expected_invdepth = 0.0f;
 
-	// Iterate over batches until all done or range is complete
-	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
+	// Iterate our block through the tiles until there is no more work
+	for (int i = 0; i < rounds; i++, remaining -= BLOCK_SIZE)
 	{
-		// End if entire block votes that it is done rasterizing
+		// Once every thread is in sync (completed work), break
 		int num_done = __syncthreads_count(done);
 		if (num_done == BLOCK_SIZE)
 			break;
 
 		// Collectively fetch per-Gaussian data from global to shared
-		int progress = i * BLOCK_SIZE + block.thread_rank();
-		if (range.x + progress < range.y)
+		int thread_rank = threadIdx.y * blockDim.x + threadIdx.x;
+		int progress = i * BLOCK_SIZE + thread_rank;
+		if (range.x + progress < range.y) // check that I haven't left the row
 		{
 			int coll_id = point_list[range.x + progress];
-			collected_id[block.thread_rank()] = coll_id;
-			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
-			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
+			batch[thread_rank].id = coll_id;
+			batch[thread_rank].xy = points_xy_image[coll_id];
+			batch[thread_rank].opacity = conic_opacity[coll_id];
 		}
-		block.sync();
+		// Synchronize the threads before continuing to parse the next batch
+		__syncthreads();
 
 		// Iterate over current batch
-		for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++)
+		for (int j = 0; !done && j < min(BLOCK_SIZE, remaining); j++)
 		{
 			// Keep track of current position in range
-			contributor++;
+			cur_contributor++;
 
 			// Resample using conic matrix (cf. "Surface 
 			// Splatting" by Zwicker et al., 2001)
-			float2 xy = collected_xy[j];
-			float2 d = { xy.x - pixf.x, xy.y - pixf.y };
-			float4 con_o = collected_conic_opacity[j];
+			// This was one of the papers mentioned in our presentation
+			float2 xy = batch[j].xy;
+			float2 d = { xy.x - px_float.x, xy.y - px_float.y };
+			float4 con_o = batch[j].opacity;
 			float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
 			if (power > 0.0f)
 				continue;
 
 			// Eq. (2) from 3D Gaussian splatting paper.
-			// Obtain alpha by multiplying with Gaussian opacity
-			// and its exponential falloff from mean.
-			// Avoid numerical instabilities (see paper appendix). 
 			float alpha = min(0.99f, con_o.w * exp(power));
 			if (alpha < 1.0f / 255.0f)
 				continue;
@@ -369,30 +391,32 @@ renderCUDA(
 
 			// Eq. (3) from 3D Gaussian splatting paper.
 			for (int ch = 0; ch < CHANNELS; ch++)
-				C[ch] += features[collected_id[j] * CHANNELS + ch] * alpha * T;
+				C[ch] += features[batch[j].id * CHANNELS + ch] * alpha * T;
 
 			if(invdepth)
-			expected_invdepth += (1 / depths[collected_id[j]]) * alpha * T;
+			expected_invdepth += (1 / depths[batch[j].id]) * alpha * T;
 
 			T = test_T;
 
 			// Keep track of last range entry to update this
 			// pixel.
-			last_contributor = contributor;
+			last_contributor = cur_contributor;
 		}
 	}
 
-	// All threads that treat valid pixel write out their final
-	// rendering data to the frame and auxiliary buffers.
+	// Output final color if this is a valid thread
 	if (inside)
 	{
-		final_T[pix_id] = T;
-		n_contrib[pix_id] = last_contributor;
 		for (int ch = 0; ch < CHANNELS; ch++)
-			out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
+			out_color[ch * H * W + px_idx] = C[ch] + (T * bg_color[ch]);
 
-		if (invdepth)
-		invdepth[pix_id] = expected_invdepth;// 1. / (expected_depth + T * 1e3);
+		// Output to helper buffers
+		final_T[px_idx] = T;
+		n_contrib[px_idx] = last_contributor;
+
+		if (invdepth) {
+			invdepth[px_idx] = expected_invdepth;// 1. / (expected_depth + T * 1e3);
+		}
 	}
 }
 
