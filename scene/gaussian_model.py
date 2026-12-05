@@ -246,10 +246,14 @@ class GaussianModel:
         el = PlyElement.describe(elements, 'vertex')
         PlyData([el]).write(path)
 
-    def reset_opacity(self): # alfonso?
-        opacities_new = self.inverse_opacity_activation(torch.min(self.get_opacity, torch.ones_like(self.get_opacity)*0.01))
-        optimizable_tensors = self.replace_tensor_to_optimizer(opacities_new, "opacity")
-        self._opacity = optimizable_tensors["opacity"]
+    def reset_opacity(self):
+        # Alfonso - density control
+        # Every opacity above 0.01 is pushed down to 0.01
+        capped = torch.clamp(self.get_opacity, max=0.01)
+        # Back to stored form, then swap it into the optimizer
+        stored = self.inverse_opacity_activation(capped)
+        swapped = self.replace_tensor_to_optimizer(stored, "opacity")
+        self._opacity = swapped["opacity"]
 
     def load_ply(self, path, use_train_test_exp = False):
         plydata = PlyData.read(path)
@@ -316,22 +320,25 @@ class GaussianModel:
         """
         return self.optimizer.prune_rows(mask)
 
-    def prune_points(self, mask): # alfonso?
-        valid_points_mask = ~mask
-        optimizable_tensors = self._prune_optimizer(valid_points_mask)
+    def prune_points(self, mask):
+        # Alfonso - density control
+        # mask is True for the Gaussians to delete
+        keep = ~mask
+        kept = self._prune_optimizer(keep)
 
-        self._xyz = optimizable_tensors["xyz"]
-        self._features_dc = optimizable_tensors["f_dc"]
-        self._features_rest = optimizable_tensors["f_rest"]
-        self._opacity = optimizable_tensors["opacity"]
-        self._scaling = optimizable_tensors["scaling"]
-        self._rotation = optimizable_tensors["rotation"]
+        # Save the shorter tensors the optimizer hands back
+        self._xyz = kept["xyz"]
+        self._features_dc = kept["f_dc"]
+        self._features_rest = kept["f_rest"]
+        self._opacity = kept["opacity"]
+        self._scaling = kept["scaling"]
+        self._rotation = kept["rotation"]
 
-        self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
-
-        self.denom = self.denom[valid_points_mask]
-        self.max_radii2D = self.max_radii2D[valid_points_mask]
-        self.tmp_radii = self.tmp_radii[valid_points_mask]
+        # Same rows come out of the evidence arrays
+        self.xyz_gradient_accum = self.xyz_gradient_accum[keep]
+        self.denom = self.denom[keep]
+        self.max_radii2D = self.max_radii2D[keep]
+        self.tmp_radii = self.tmp_radii[keep]
 
     def cat_tensors_to_optimizer(self, tensors_dict): # Neva
         """
@@ -339,89 +346,130 @@ class GaussianModel:
         """
         return self.optimizer.add_rows(tensors_dict)
 
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii): # alfonso?
-        d = {"xyz": new_xyz,
-        "f_dc": new_features_dc,
-        "f_rest": new_features_rest,
-        "opacity": new_opacities,
-        "scaling" : new_scaling,
-        "rotation" : new_rotation}
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii):
+        # Alfonso - density control
+        # New Gaussians go on the end of every table
+        new_rows = {"xyz": new_xyz,
+                    "f_dc": new_features_dc,
+                    "f_rest": new_features_rest,
+                    "opacity": new_opacities,
+                    "scaling": new_scaling,
+                    "rotation": new_rotation}
+        longer = self.cat_tensors_to_optimizer(new_rows)
 
-        optimizable_tensors = self.cat_tensors_to_optimizer(d)
-        self._xyz = optimizable_tensors["xyz"]
-        self._features_dc = optimizable_tensors["f_dc"]
-        self._features_rest = optimizable_tensors["f_rest"]
-        self._opacity = optimizable_tensors["opacity"]
-        self._scaling = optimizable_tensors["scaling"]
-        self._rotation = optimizable_tensors["rotation"]
-
+        # Save the longer tensors, and add the new radii on the end too
+        self._xyz = longer["xyz"]
+        self._features_dc = longer["f_dc"]
+        self._features_rest = longer["f_rest"]
+        self._opacity = longer["opacity"]
+        self._scaling = longer["scaling"]
+        self._rotation = longer["rotation"]
         self.tmp_radii = torch.cat((self.tmp_radii, new_tmp_radii))
-        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
-    def densify_and_split(self, grads, grad_threshold, scene_extent, N=2): # alfonso?
-        n_init_points = self.get_xyz.shape[0]
-        # Extract points that satisfy the gradient condition
-        padded_grad = torch.zeros((n_init_points), device="cuda")
-        padded_grad[:grads.shape[0]] = grads.squeeze()
-        selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
-        selected_pts_mask = torch.logical_and(selected_pts_mask,
-                                              torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
+        # Evidence starts over for everyone
+        total = self._xyz.shape[0]
+        where = self._xyz.device
+        self.xyz_gradient_accum = torch.zeros((total, 1), device=where)
+        self.denom = torch.zeros((total, 1), device=where)
+        self.max_radii2D = torch.zeros((total), device=where)
 
-        stds = self.get_scaling[selected_pts_mask].repeat(N,1)
-        means =torch.zeros((stds.size(0), 3),device="cuda")
-        samples = torch.normal(mean=means, std=stds)
-        rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N,1,1)
-        new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[selected_pts_mask].repeat(N, 1)
-        new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_pts_mask].repeat(N,1) / (0.8*N))
-        new_rotation = self._rotation[selected_pts_mask].repeat(N,1)
-        new_features_dc = self._features_dc[selected_pts_mask].repeat(N,1,1)
-        new_features_rest = self._features_rest[selected_pts_mask].repeat(N,1,1)
-        new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
-        new_tmp_radii = self.tmp_radii[selected_pts_mask].repeat(N)
+    def random_normal(self, shape, where):
+        # Alfonso - density control
+        # Normal random numbers from two uniform ones (Box-Muller)
+        # u1 is in (0, 1], so the log never sees 0
+        u1 = 1 - torch.rand(shape, device=where)
+        u2 = torch.rand(shape, device=where)
+        return torch.sqrt(-2 * torch.log(u1)) * torch.cos(2 * 3.141592653589793 * u2)
 
+    def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
+        # Alfonso - density control
+        # Big Gaussians that need help -> N smaller ones each
+        # How many Gaussians there are now, and where they live (CPU or GPU)
+        total = self._xyz.shape[0]
+        where = self._xyz.device
+
+        # grads only covers the Gaussians from before cloning, new clones get 0
+        pull = torch.zeros((total), device=where)
+        pull[:grads.shape[0]] = grads.squeeze()
+
+        # Pick the ones pulled hard enough AND bigger than the size cutoff
+        size = self.get_scaling
+        needs_help = pull >= grad_threshold
+        big = size.max(dim=1).values > self.percent_dense * scene_extent
+        picked = needs_help & big
+
+        # Random spot inside each parent: a longer axis lets the child land farther out
+        parent_size = size[picked].repeat(N, 1)
+        offset = parent_size * self.random_normal(parent_size.shape, where)
+        # Turn the offset the same way the parent is turned
+        turn = build_rotation(self._rotation[picked]).repeat(N, 1, 1)
+        offset = (turn @ offset.unsqueeze(-1)).squeeze(-1)
+
+        # Child position = parent center + turned offset
+        new_xyz = self._xyz[picked].repeat(N, 1) + offset
+        # Children are 1.6x smaller (0.8 * N with N = 2), stored as log
+        new_scaling = self.scaling_inverse_activation(parent_size / (0.8 * N))
+        # Everything else is copied from the parent
+        new_rotation = self._rotation[picked].repeat(N, 1)
+        new_features_dc = self._features_dc[picked].repeat(N, 1, 1)
+        new_features_rest = self._features_rest[picked].repeat(N, 1, 1)
+        new_opacity = self._opacity[picked].repeat(N, 1)
+        new_tmp_radii = self.tmp_radii[picked].repeat(N)
+
+        # Add the children on the end
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_tmp_radii)
 
-        prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
-        self.prune_points(prune_filter)
+        # Parents go away, the children just added stay
+        children = torch.zeros(N * int(picked.sum()), dtype=torch.bool, device=where)
+        self.prune_points(torch.cat((picked, children)))
 
-    def densify_and_clone(self, grads, grad_threshold, scene_extent): # alfonso?
-        # Extract points that satisfy the gradient condition
-        selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
-        selected_pts_mask = torch.logical_and(selected_pts_mask,
-                                              torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
-        
-        new_xyz = self._xyz[selected_pts_mask]
-        new_features_dc = self._features_dc[selected_pts_mask]
-        new_features_rest = self._features_rest[selected_pts_mask]
-        new_opacities = self._opacity[selected_pts_mask]
-        new_scaling = self._scaling[selected_pts_mask]
-        new_rotation = self._rotation[selected_pts_mask]
+    def densify_and_clone(self, grads, grad_threshold, scene_extent):
+        # Alfonso - density control
+        # Small Gaussians that need help -> one exact copy each
+        # Length of each pull, then pick the ones pulled hard enough AND no bigger than the size cutoff
+        pull = torch.sqrt((grads * grads).sum(dim=-1))
+        needs_help = pull >= grad_threshold
+        small = self.get_scaling.max(dim=1).values <= self.percent_dense * scene_extent
+        picked = needs_help & small
 
-        new_tmp_radii = self.tmp_radii[selected_pts_mask]
+        # Copy every row of the picked ones onto the end
+        self.densification_postfix(self._xyz[picked], self._features_dc[picked], self._features_rest[picked],
+                                   self._opacity[picked], self._scaling[picked], self._rotation[picked],
+                                   self.tmp_radii[picked])
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii)
+    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii):
+        # Alfonso - density control
+        # One full run, train.py calls this every 100 iterations
+        # Average pull per Gaussian, 0 if it was never seen
+        avg_pull = self.xyz_gradient_accum / self.denom
+        avg_pull[avg_pull.isnan()] = 0.0
 
-    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii): # alfonso?
-        grads = self.xyz_gradient_accum / self.denom
-        grads[grads.isnan()] = 0.0
-
+        # Remember the screen radii, then copy the small ones and split the big ones
         self.tmp_radii = radii
-        self.densify_and_clone(grads, max_grad, extent)
-        self.densify_and_split(grads, max_grad, extent)
+        self.densify_and_clone(avg_pull, max_grad, extent)
+        self.densify_and_split(avg_pull, max_grad, extent)
 
-        prune_mask = (self.get_opacity < min_opacity).squeeze()
+        # Too faint to matter
+        delete = (self.get_opacity < min_opacity).squeeze()
         if max_screen_size:
-            big_points_vs = self.max_radii2D > max_screen_size
-            big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
-            prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
-        self.prune_points(prune_mask)
-        tmp_radii = self.tmp_radii
-        self.tmp_radii = None
+            # After the first opacity reset, huge ones go too
+            huge_on_screen = self.max_radii2D > max_screen_size
+            huge_in_scene = self.get_scaling.max(dim=1).values > 0.1 * extent
+            delete = delete | huge_on_screen | huge_in_scene
+        self.prune_points(delete)
 
+        # Done: drop the radii and free unused GPU memory
+        self.tmp_radii = None
         torch.cuda.empty_cache()
 
-    def add_densification_stats(self, viewspace_point_tensor, update_filter): # alfonso?
-        self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
+    def add_densification_stats(self, viewspace_point_tensor, update_filter):
+        # Alfonso - density control
+        # Flatten the visible list so [K] and [K,1] both work
+        update_filter = update_filter.reshape(-1)
+        # Pull on each visible Gaussian's screen position (x, y only)
+        g = viewspace_point_tensor.grad[update_filter, :2]
+        # Length of the pull: sqrt(x^2 + y^2)
+        length = torch.sqrt((g * g).sum(dim=1, keepdim=True))
+        # Add it to the running total, and count one more look
+        self.xyz_gradient_accum[update_filter] += length
         self.denom[update_filter] += 1
