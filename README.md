@@ -81,17 +81,18 @@ python -m tests.test_loss            # L1 and SSIM gradients correct, SSIM match
 
 All of them print `ALL PASS`. The gradient tests use `gradcheck`, which compares my gradients to a numerical derivative.
 
-#### Full pipeline on main (Neva's optimizer + Alfonso's density control)
+#### Full pipeline on main (Neva's optimizer + Alfonso's density control + Ethan's rasterizer)
 
-After merging Alfonso's density control into main, I ran the full 30k training again on the panther scene with the same settings (`-r 2`, `--eval`, every 8th frame held out for testing).
+After merging everyone's parts into main, I ran the full 30k training again on the panther scene with the same settings (`-r 2`, `--eval`, every 8th frame held out for testing). Each row adds one more of our own parts in place of the reference code:
 
 | Run | PSNR | SSIM | LPIPS | Gaussians | Time |
 |---|---|---|---|---|---|
 | Reference implementation | 25.99 | 0.876 | 0.136 | – | 19.0 min |
 | Neva's optimizer + reference density control | 26.00 | 0.8756 | 0.1365 | 2.43M | 21.2 min |
-| Neva's optimizer + Alfonso's density control (main) | 26.00 | 0.8756 | 0.1368 | 2.43M | 21.4 min |
+| + Alfonso's density control | 26.00 | 0.8756 | 0.1368 | 2.43M | 21.4 min |
+| + Ethan's renderCUDA (full pipeline) | 26.01 | 0.8760 | 0.1366 | 2.43M | 21.5 min |
 
-All three runs match within about 0.01 dB, so our hand-written optimization and density control work together and give the same quality as the original. The results for this run (training log, metrics and snapshots) are in `results/main/panther_30k/`.
+All runs match within about 0.01 dB, so all three of our parts work together and give the same quality as the original. The results for each run (training log, metrics and snapshots) are in `results/neva/`, `results/main/` and `results/full/`.
 
 ### Future Work
 
