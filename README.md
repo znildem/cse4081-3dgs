@@ -81,21 +81,17 @@ python -m tests.test_loss            # L1 and SSIM gradients correct, SSIM match
 
 All of them print `ALL PASS`. The gradient tests use `gradcheck`, which compares my gradients to a numerical derivative.
 
-### Results
+#### Full pipeline on main (Neva's optimizer + Alfonso's density control)
 
-Panther statue (287 frames from Ethan's video, COLMAP poses, half resolution, every 8th frame held out for testing), 30,000 iterations. The "reference" column is the original graphdeco-inria code with the same settings.
+After merging Alfonso's density control into main, I ran the full 30k training again on the panther scene with the same settings (`-r 2`, `--eval`, every 8th frame held out for testing).
 
-| | Reference | Mine |
-|---|---|---|
-| Test PSNR at 7k | 24.64 | 24.35 |
-| Test PSNR at 30k | 26.00 | 26.01 |
-| PSNR (`metrics.py`) | 25.99 | 26.00 |
-| SSIM (`metrics.py`) | 0.876 | 0.876 |
-| LPIPS (`metrics.py`, lower is better) | 0.136 | 0.137 |
-| Training time | 18 min 58 s | 21 min 13 s |
-| Final number of Gaussians | | 2.43 million |
+| Run | PSNR | SSIM | LPIPS | Gaussians | Time |
+|---|---|---|---|---|---|
+| Reference implementation | 25.99 | 0.876 | 0.136 | – | 19.0 min |
+| Neva's optimizer + reference density control | 26.00 | 0.8756 | 0.1365 | 2.43M | 21.2 min |
+| Neva's optimizer + Alfonso's density control (main) | 26.00 | 0.8756 | 0.1368 | 2.43M | 21.4 min |
 
-My version gets the same quality as the reference. It's about 2 minutes slower because the reference uses fused CUDA code for the loss and optimizer, while mine is written in plain PyTorch. The training log, metrics, and snapshot images are in `results/neva/panther_30k/`, and the reference's metrics are in `results/reference/`.
+All three runs match within about 0.01 dB, so our hand-written optimization and density control work together and give the same quality as the original. The results for this run (training log, metrics and snapshots) are in `results/main/panther_30k/`.
 
 ### Future Work
 
